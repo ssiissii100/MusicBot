@@ -1,3 +1,4 @@
+import uuid
 import asyncio
 import os
 from dataclasses import dataclass
@@ -44,6 +45,8 @@ class Song:
     stream_url: str
     requested_by: str
     thumbnail: Optional[str] = None
+    playlist_id: Optional[str] = None
+    playlist_name: Optional[str] = None
 
 
 queues: dict[int, list[Song]] = {}
@@ -278,7 +281,76 @@ async def create_songs_from_playlist(url: str, requested_by: str) -> list[Song]:
 # ============================================================
 # EMBEDS
 # ============================================================
+def skip_current_song(guild_id: int) -> bool:
+    guild = client.get_guild(guild_id)
 
+    if guild is None:
+        return False
+
+    voice_client = guild.voice_client
+
+    if voice_client is None or not voice_client.is_connected():
+        return False
+
+    if voice_client.is_playing() or voice_client.is_paused():
+        voice_client.stop()
+        return True
+
+    return False
+
+
+def skip_current_playlist(guild_id: int) -> tuple[bool, int, Optional[str]]:
+    """
+    Überspringt die komplette Playlist des aktuellen Songs.
+    Entfernt alle weiteren Songs derselben Playlist aus der Queue
+    und stoppt den aktuellen Song.
+    """
+    guild = client.get_guild(guild_id)
+
+    if guild is None:
+        return False, 0, None
+
+    voice_client = guild.voice_client
+
+    if voice_client is None or not voice_client.is_connected():
+        return False, 0, None
+
+    current_song = now_playing.get(guild_id)
+
+    if current_song is None:
+        return False, 0, None
+
+    if not current_song.playlist_id:
+        return False, 0, None
+
+    playlist_id = current_song.playlist_id
+    playlist_name = current_song.playlist_name
+
+    queue = queues.get(guild_id, [])
+
+    old_count = len(queue)
+
+    queues[guild_id] = [
+        song for song in queue
+        if song.playlist_id != playlist_id
+    ]
+
+    removed_from_queue = old_count - len(queues[guild_id])
+
+    if voice_client.is_playing() or voice_client.is_paused():
+        voice_client.stop()
+
+    # +1 wegen aktuellem Song
+    skipped_total = removed_from_queue + 1
+
+    return True, skipped_total, playlist_name
+
+
+def clear_queue(guild_id: int):
+    queues[guild_id] = []
+    now_playing[guild_id] = None
+    history[guild_id] = []
+    
 def create_song_embed(
     song: Song,
     title: str,
@@ -539,20 +611,59 @@ class MusicControlView(discord.ui.View):
 
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @discord.ui.button(label="Skip", emoji="➡️", style=ButtonStyle.primary)
+    @discord.ui.button(label="Skip Song", emoji="➡️", style=ButtonStyle.primary)
     async def skip_button(
         self,
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ):
-        voice_client = interaction.guild.voice_client if interaction.guild else None
-
-        if voice_client and (voice_client.is_playing() or voice_client.is_paused()):
-            voice_client.stop()
-            await interaction.response.send_message("Song übersprungen.", ephemeral=True)
+        if interaction.guild_id is None:
+            await interaction.response.send_message(
+                "Dieser Button funktioniert nur auf einem Server.",
+                ephemeral=True,
+            )
             return
 
-        await interaction.response.send_message("Es läuft gerade kein Song.", ephemeral=True)
+        skipped = skip_current_song(interaction.guild_id)
+
+        if skipped:
+            await interaction.response.send_message(
+                "Song übersprungen.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(
+            "Es läuft gerade kein Song.",
+            ephemeral=True,
+        )
+
+        @discord.ui.button(label="Skip Playlist", emoji="⏭️", style=ButtonStyle.danger)
+        async def skip_playlist_button(
+            self,
+            interaction: discord.Interaction,
+            button: discord.ui.Button,
+        ):
+            if interaction.guild_id is None:
+                await interaction.response.send_message(
+                    "Dieser Button funktioniert nur auf einem Server.",
+                    ephemeral=True,
+                )
+                return
+
+            skipped, skipped_count, playlist_name = skip_current_playlist(interaction.guild_id)
+
+            if skipped:
+                await interaction.response.send_message(
+                    f"Playlist übersprungen. {skipped_count} Song(s) entfernt.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.send_message(
+                "Der aktuelle Song gehört zu keiner Playlist.",
+                ephemeral=True,
+            )
 
     @discord.ui.button(label="Stop", emoji="⏹️", style=ButtonStyle.danger)
     async def stop_button(
@@ -684,6 +795,13 @@ async def play_playlist(interaction: discord.Interaction, url: str):
 
         songs = await create_songs_from_playlist(url, interaction.user.display_name)
 
+        playlist_id = str(uuid.uuid4())
+        playlist_name = "Playlist"
+
+        for song in songs:
+            song.playlist_id = playlist_id
+            song.playlist_name = playlist_name
+            
         if not songs:
             await interaction.followup.send("Keine abspielbaren Songs gefunden.")
             return
@@ -734,19 +852,35 @@ async def play_playlist(interaction: discord.Interaction, url: str):
 
 @tree.command(name="skip", description="Überspringt den aktuellen Song.")
 async def skip(interaction: discord.Interaction):
-    voice_client = interaction.guild.voice_client if interaction.guild else None
-
-    if voice_client is None or not voice_client.is_connected():
-        await interaction.response.send_message("Ich bin in keinem Voice-Channel.")
+    if interaction.guild_id is None:
+        await interaction.response.send_message("Dieser Command funktioniert nur auf einem Server.")
         return
 
-    if voice_client.is_playing() or voice_client.is_paused():
-        voice_client.stop()
+    skipped = skip_current_song(interaction.guild_id)
+
+    if skipped:
         await interaction.response.send_message("Song übersprungen.")
         return
 
     await interaction.response.send_message("Es läuft gerade kein Song.")
 
+@tree.command(name="skip_playlist", description="Überspringt die komplette aktuelle Playlist.")
+async def skip_playlist(interaction: discord.Interaction):
+    if interaction.guild_id is None:
+        await interaction.response.send_message("Dieser Command funktioniert nur auf einem Server.")
+        return
+
+    skipped, skipped_count, playlist_name = skip_current_playlist(interaction.guild_id)
+
+    if skipped:
+        await interaction.response.send_message(
+            f"Playlist übersprungen. {skipped_count} Song(s) entfernt."
+        )
+        return
+
+    await interaction.response.send_message(
+        "Der aktuelle Song gehört zu keiner Playlist."
+    )
 
 @tree.command(name="pause", description="Pausiert die Musik.")
 async def pause(interaction: discord.Interaction):
