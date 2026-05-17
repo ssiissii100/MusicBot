@@ -1,6 +1,9 @@
-import uuid
+# bot.py
+
 import asyncio
+import json
 import os
+import uuid
 from dataclasses import dataclass
 from typing import Optional
 
@@ -22,6 +25,65 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
 SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
+
+
+# ============================================================
+# OWNER / SETTINGS
+# ============================================================
+
+OWNER_USER_ID = 282937869268680705
+SETTINGS_FILE = "musicbot_settings.json"
+
+DEFAULT_SETTINGS = {
+    "volume": 70,
+    "idle_disconnect_minutes": 5,
+    "spotify_playlist_limit": 25,
+    "show_queue_public": True,
+}
+
+
+def load_settings() -> dict:
+    if not os.path.exists(SETTINGS_FILE):
+        return {}
+
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as file:
+            return json.load(file)
+    except Exception:
+        return {}
+
+
+def save_settings():
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as file:
+        json.dump(guild_settings, file, indent=4, ensure_ascii=False)
+
+
+guild_settings = load_settings()
+
+
+def get_guild_settings(guild_id: int) -> dict:
+    guild_key = str(guild_id)
+
+    if guild_key not in guild_settings:
+        guild_settings[guild_key] = DEFAULT_SETTINGS.copy()
+        save_settings()
+
+    settings = guild_settings[guild_key]
+
+    for key, value in DEFAULT_SETTINGS.items():
+        settings.setdefault(key, value)
+
+    return settings
+
+
+def update_guild_setting(guild_id: int, key: str, value):
+    settings = get_guild_settings(guild_id)
+    settings[key] = value
+    save_settings()
+
+
+def is_owner(user_id: int) -> bool:
+    return user_id == OWNER_USER_ID
 
 
 # ============================================================
@@ -53,15 +115,13 @@ queues: dict[int, list[Song]] = {}
 now_playing: dict[int, Optional[Song]] = {}
 history: dict[int, list[Song]] = {}
 idle_tasks: dict[int, asyncio.Task] = {}
+current_audio_sources: dict[int, discord.PCMVolumeTransformer] = {}
 
 
 # ============================================================
 # YT-DLP / FFMPEG CONFIG
 # ============================================================
 
-# Für einzelne Songs:
-# - noplaylist=True verhindert, dass ein Link oder Suchresultat mehrere Songs lädt.
-# - ytsearch1 nimmt genau ein Suchresultat.
 YTDL_SONG_OPTIONS = {
     "format": "bestaudio/best",
     "quiet": True,
@@ -72,8 +132,6 @@ YTDL_SONG_OPTIONS = {
     "ignoreerrors": True,
 }
 
-# Für Playlists:
-# - noplaylist=False erlaubt mehrere Einträge.
 YTDL_PLAYLIST_OPTIONS = {
     "format": "bestaudio/best",
     "quiet": True,
@@ -167,10 +225,6 @@ def spotify_playlist_to_search_queries(url: str, limit: int = 25) -> list[str]:
 # ============================================================
 
 def extract_youtube_info(query_or_url: str) -> Song:
-    """
-    Extrahiert genau einen Song.
-    Wird für /play und Spotify-Track-Links verwendet.
-    """
     with yt_dlp.YoutubeDL(YTDL_SONG_OPTIONS) as ytdl:
         info = ytdl.extract_info(query_or_url, download=False)
 
@@ -224,7 +278,11 @@ async def create_song(url: str, requested_by: str) -> Song:
     return song
 
 
-async def create_songs_from_playlist(url: str, requested_by: str) -> list[Song]:
+async def create_songs_from_playlist(
+    url: str,
+    requested_by: str,
+    playlist_limit: int = 25,
+) -> list[Song]:
     loop = asyncio.get_running_loop()
     songs: list[Song] = []
 
@@ -232,7 +290,10 @@ async def create_songs_from_playlist(url: str, requested_by: str) -> list[Song]:
         if not is_spotify_playlist(url):
             raise RuntimeError("Für /play_playlist bitte einen Spotify-Playlist-Link verwenden.")
 
-        queries = await loop.run_in_executor(None, spotify_playlist_to_search_queries, url)
+        queries = await loop.run_in_executor(
+            None,
+            lambda: spotify_playlist_to_search_queries(url, playlist_limit),
+        )
 
         for query in queries:
             try:
@@ -281,6 +342,255 @@ async def create_songs_from_playlist(url: str, requested_by: str) -> list[Song]:
 # ============================================================
 # EMBEDS
 # ============================================================
+
+def create_song_embed(
+    song: Song,
+    title: str,
+    color: discord.Color = discord.Color.orange(),
+) -> discord.Embed:
+    embed = discord.Embed(
+        title=title,
+        description=f"[{song.title}]({song.webpage_url})",
+        color=color,
+    )
+
+    embed.add_field(
+        name="Angefragt von",
+        value=song.requested_by,
+        inline=True,
+    )
+
+    if song.playlist_name:
+        embed.add_field(
+            name="Playlist",
+            value=song.playlist_name,
+            inline=True,
+        )
+
+    if song.thumbnail:
+        embed.set_thumbnail(url=song.thumbnail)
+
+    embed.set_footer(text="MusicBot")
+
+    return embed
+
+
+def create_queue_embed(guild_id: int) -> discord.Embed:
+    current = now_playing.get(guild_id)
+    queue_items = queues.get(guild_id, [])
+
+    embed = discord.Embed(
+        title="Queue",
+        color=discord.Color.blurple(),
+    )
+
+    if current:
+        now_text = f"[{current.title}]({current.webpage_url})"
+
+        if current.playlist_name:
+            now_text += f"\nPlaylist: `{current.playlist_name}`"
+
+        embed.add_field(
+            name="Jetzt",
+            value=now_text,
+            inline=False,
+        )
+
+    if queue_items:
+        queue_text = ""
+
+        for index, song in enumerate(queue_items[:10], start=1):
+            playlist_text = ""
+
+            if song.playlist_name:
+                playlist_text = f" `[{song.playlist_name}]`"
+
+            queue_text += (
+                f"`{index}.` "
+                f"[{song.title}]({song.webpage_url})"
+                f"{playlist_text} — {song.requested_by}\n"
+            )
+
+        if len(queue_items) > 10:
+            queue_text += f"\n...und {len(queue_items) - 10} weitere."
+
+        embed.add_field(
+            name="Nächste Songs",
+            value=queue_text,
+            inline=False,
+        )
+    else:
+        embed.add_field(
+            name="Nächste Songs",
+            value="Die Queue ist leer.",
+            inline=False,
+        )
+
+    return embed
+
+
+def create_playlist_queued_embed(
+    songs: list[Song],
+    added_count: int,
+    playlist_name: str,
+) -> discord.Embed:
+    first_song = songs[0]
+
+    embed = discord.Embed(
+        title="Playlist queued",
+        description=f"{added_count} Song(s) wurden zur Queue hinzugefügt.",
+        color=discord.Color.orange(),
+    )
+
+    embed.add_field(
+        name="Playlist",
+        value=playlist_name,
+        inline=True,
+    )
+
+    embed.add_field(
+        name="Erster Song",
+        value=f"[{first_song.title}]({first_song.webpage_url})",
+        inline=False,
+    )
+
+    if first_song.thumbnail:
+        embed.set_thumbnail(url=first_song.thumbnail)
+
+    embed.set_footer(text="MusicBot")
+
+    return embed
+
+
+def create_help_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="MusicBot Hilfe",
+        description="Alle verfügbaren Commands und Buttons.",
+        color=discord.Color.blurple(),
+    )
+
+    embed.add_field(
+        name="/play",
+        value="Spielt einen einzelnen YouTube-Link, Spotify-Track-Link oder Suchbegriff ab. Wenn bereits Musik läuft, wird der Song zur Queue hinzugefügt.",
+        inline=False,
+    )
+
+    embed.add_field(
+        name="/play_playlist",
+        value="Fügt eine YouTube- oder Spotify-Playlist zur Queue hinzu.",
+        inline=False,
+    )
+
+    embed.add_field(
+        name="/skip",
+        value="Überspringt nur den aktuellen Song. Die restliche Queue bleibt erhalten.",
+        inline=False,
+    )
+
+    embed.add_field(
+        name="/skip_playlist",
+        value="Überspringt die komplette aktuelle Playlist. Alle weiteren Songs dieser Playlist werden aus der Queue entfernt.",
+        inline=False,
+    )
+
+    embed.add_field(
+        name="/pause",
+        value="Pausiert die aktuelle Musik.",
+        inline=False,
+    )
+
+    embed.add_field(
+        name="/resume",
+        value="Setzt die pausierte Musik fort.",
+        inline=False,
+    )
+
+    embed.add_field(
+        name="/queue",
+        value="Zeigt den aktuellen Song und die nächsten Songs in der Queue.",
+        inline=False,
+    )
+
+    embed.add_field(
+        name="/nowplaying",
+        value="Zeigt den aktuell laufenden Song mit Steuerungsbuttons.",
+        inline=False,
+    )
+
+    embed.add_field(
+        name="/settings",
+        value="Öffnet das Settings-Menü. Nur der Bot-Owner darf diese Einstellungen ändern.",
+        inline=False,
+    )
+
+    embed.add_field(
+        name="/leave",
+        value="Der Bot verlässt den Voice-Channel und leert die Queue.",
+        inline=False,
+    )
+
+    embed.add_field(
+        name="Buttons",
+        value=(
+            "`Pause` — pausiert oder setzt die Musik fort\n"
+            "`Zurück` — spielt den vorherigen Song erneut\n"
+            "`Skip Song` — überspringt nur den aktuellen Song\n"
+            "`Skip Playlist` — überspringt die ganze aktuelle Playlist\n"
+            "`Stop` — stoppt alles und leert die Queue\n"
+            "`Queue` — zeigt die aktuelle Queue"
+        ),
+        inline=False,
+    )
+
+    embed.set_footer(text="MusicBot")
+
+    return embed
+
+
+def create_settings_embed(guild_id: int) -> discord.Embed:
+    settings = get_guild_settings(guild_id)
+
+    embed = discord.Embed(
+        title="MusicBot Settings",
+        description="Hier kannst du die wichtigsten Bot-Einstellungen ändern.",
+        color=discord.Color.blurple(),
+    )
+
+    embed.add_field(
+        name="Lautstärke",
+        value=f"{settings.get('volume', 70)}%",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="Auto-Disconnect",
+        value=f"{settings.get('idle_disconnect_minutes', 5)} Minute(n)",
+        inline=True,
+    )
+
+    embed.add_field(
+        name="Spotify-Playlist Limit",
+        value=f"{settings.get('spotify_playlist_limit', 25)} Song(s)",
+        inline=True,
+    )
+
+    queue_public = settings.get("show_queue_public", True)
+
+    embed.add_field(
+        name="Queue-Anzeige",
+        value="Öffentlich" if queue_public else "Privat",
+        inline=True,
+    )
+
+    embed.set_footer(text="Nur der Bot-Owner darf diese Einstellungen ändern.")
+
+    return embed
+
+
+# ============================================================
+# PLAYBACK HELPER
+# ============================================================
+
 def skip_current_song(guild_id: int) -> bool:
     guild = client.get_guild(guild_id)
 
@@ -300,11 +610,6 @@ def skip_current_song(guild_id: int) -> bool:
 
 
 def skip_current_playlist(guild_id: int) -> tuple[bool, int, Optional[str]]:
-    """
-    Überspringt die komplette Playlist des aktuellen Songs.
-    Entfernt alle weiteren Songs derselben Playlist aus der Queue
-    und stoppt den aktuellen Song.
-    """
     guild = client.get_guild(guild_id)
 
     if guild is None:
@@ -327,7 +632,6 @@ def skip_current_playlist(guild_id: int) -> tuple[bool, int, Optional[str]]:
     playlist_name = current_song.playlist_name
 
     queue = queues.get(guild_id, [])
-
     old_count = len(queue)
 
     queues[guild_id] = [
@@ -340,7 +644,6 @@ def skip_current_playlist(guild_id: int) -> tuple[bool, int, Optional[str]]:
     if voice_client.is_playing() or voice_client.is_paused():
         voice_client.stop()
 
-    # +1 wegen aktuellem Song
     skipped_total = removed_from_queue + 1
 
     return True, skipped_total, playlist_name
@@ -350,70 +653,16 @@ def clear_queue(guild_id: int):
     queues[guild_id] = []
     now_playing[guild_id] = None
     history[guild_id] = []
-    
-def create_song_embed(
-    song: Song,
-    title: str,
-    color: discord.Color = discord.Color.orange(),
-) -> discord.Embed:
-    embed = discord.Embed(
-        title=title,
-        description=f"[{song.title}]({song.webpage_url})",
-        color=color,
-    )
-
-    embed.add_field(
-        name="Angefragt von",
-        value=song.requested_by,
-        inline=True,
-    )
-
-    if song.thumbnail:
-        embed.set_thumbnail(url=song.thumbnail)
-
-    embed.set_footer(text="MusicBot")
-
-    return embed
 
 
-def create_queue_embed(guild_id: int) -> discord.Embed:
-    current = now_playing.get(guild_id)
-    queue_items = queues.get(guild_id, [])
+def apply_volume_to_current_song(guild_id: int):
+    settings = get_guild_settings(guild_id)
+    volume_percent = settings.get("volume", 70)
 
-    embed = discord.Embed(
-        title="Queue",
-        color=discord.Color.blurple(),
-    )
+    current_source = current_audio_sources.get(guild_id)
 
-    if current:
-        embed.add_field(
-            name="Jetzt",
-            value=f"[{current.title}]({current.webpage_url})",
-            inline=False,
-        )
-
-    if queue_items:
-        queue_text = ""
-
-        for index, song in enumerate(queue_items[:10], start=1):
-            queue_text += f"`{index}.` [{song.title}]({song.webpage_url}) — {song.requested_by}\n"
-
-        if len(queue_items) > 10:
-            queue_text += f"\n...und {len(queue_items) - 10} weitere."
-
-        embed.add_field(
-            name="Nächste Songs",
-            value=queue_text,
-            inline=False,
-        )
-    else:
-        embed.add_field(
-            name="Nächste Songs",
-            value="Die Queue ist leer.",
-            inline=False,
-        )
-
-    return embed
+    if current_source:
+        current_source.volume = max(0, min(volume_percent, 200)) / 100
 
 
 # ============================================================
@@ -454,6 +703,7 @@ def play_next(guild_id: int):
 
     if not queue:
         now_playing[guild_id] = None
+        current_audio_sources.pop(guild_id, None)
         start_idle_timer(guild_id)
         return
 
@@ -468,13 +718,24 @@ def play_next(guild_id: int):
     song = queue.pop(0)
     now_playing[guild_id] = song
 
-    source = discord.FFmpegPCMAudio(
+    settings = get_guild_settings(guild_id)
+    volume_percent = settings.get("volume", 70)
+    volume = max(0, min(volume_percent, 200)) / 100
+
+    ffmpeg_source = discord.FFmpegPCMAudio(
         source=song.stream_url,
         **FFMPEG_OPTIONS,
     )
 
+    audio_source = discord.PCMVolumeTransformer(
+        ffmpeg_source,
+        volume=volume,
+    )
+
+    current_audio_sources[guild_id] = audio_source
+
     voice_client.play(
-        source,
+        audio_source,
         after=lambda error: asyncio.run_coroutine_threadsafe(
             after_song(guild_id, error),
             client.loop,
@@ -490,7 +751,10 @@ async def after_song(guild_id: int, error: Optional[Exception]):
 
 
 async def disconnect_after_idle(guild_id: int):
-    await asyncio.sleep(300)
+    settings = get_guild_settings(guild_id)
+    idle_minutes = settings.get("idle_disconnect_minutes", 5)
+
+    await asyncio.sleep(idle_minutes * 60)
 
     guild = client.get_guild(guild_id)
 
@@ -511,6 +775,7 @@ async def disconnect_after_idle(guild_id: int):
     queues[guild_id] = []
     now_playing[guild_id] = None
     history[guild_id] = []
+    current_audio_sources.pop(guild_id, None)
 
     await voice_client.disconnect()
     print(f"Bot disconnected wegen Inaktivität in Guild {guild_id}")
@@ -638,32 +903,34 @@ class MusicControlView(discord.ui.View):
             ephemeral=True,
         )
 
-        @discord.ui.button(label="Skip Playlist", emoji="⏭️", style=ButtonStyle.danger)
-        async def skip_playlist_button(
-            self,
-            interaction: discord.Interaction,
-            button: discord.ui.Button,
-        ):
-            if interaction.guild_id is None:
-                await interaction.response.send_message(
-                    "Dieser Button funktioniert nur auf einem Server.",
-                    ephemeral=True,
-                )
-                return
-
-            skipped, skipped_count, playlist_name = skip_current_playlist(interaction.guild_id)
-
-            if skipped:
-                await interaction.response.send_message(
-                    f"Playlist übersprungen. {skipped_count} Song(s) entfernt.",
-                    ephemeral=True,
-                )
-                return
-
+    @discord.ui.button(label="Skip Playlist", emoji="⏭️", style=ButtonStyle.danger)
+    async def skip_playlist_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        if interaction.guild_id is None:
             await interaction.response.send_message(
-                "Der aktuelle Song gehört zu keiner Playlist.",
+                "Dieser Button funktioniert nur auf einem Server.",
                 ephemeral=True,
             )
+            return
+
+        skipped, skipped_count, playlist_name = skip_current_playlist(interaction.guild_id)
+
+        if skipped:
+            playlist_text = f" `{playlist_name}`" if playlist_name else ""
+
+            await interaction.response.send_message(
+                f"Playlist{playlist_text} übersprungen. {skipped_count} Song(s) entfernt.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(
+            "Der aktuelle Song gehört zu keiner Playlist.",
+            ephemeral=True,
+        )
 
     @discord.ui.button(label="Stop", emoji="⏹️", style=ButtonStyle.danger)
     async def stop_button(
@@ -684,6 +951,7 @@ class MusicControlView(discord.ui.View):
         queues[guild_id] = []
         now_playing[guild_id] = None
         history[guild_id] = []
+        current_audio_sources.pop(guild_id, None)
         start_idle_timer(guild_id)
 
         if voice_client:
@@ -712,8 +980,139 @@ class MusicControlView(discord.ui.View):
             )
             return
 
+        settings = get_guild_settings(interaction.guild_id)
+        show_public = settings.get("show_queue_public", True)
+
         embed = create_queue_embed(interaction.guild_id)
-        await interaction.response.send_message(embed=embed)
+
+        await interaction.response.send_message(
+            embed=embed,
+            ephemeral=not show_public,
+        )
+
+
+# ============================================================
+# SETTINGS VIEW
+# ============================================================
+
+class SettingsView(discord.ui.View):
+    def __init__(self, guild_id: int):
+        super().__init__(timeout=120)
+        self.guild_id = guild_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_owner(interaction.user.id):
+            await interaction.response.send_message(
+                "Du darfst diese Einstellungen nicht ändern.",
+                ephemeral=True,
+            )
+            return False
+
+        return True
+
+    @discord.ui.select(
+        placeholder="Bot-Lautstärke auswählen",
+        min_values=1,
+        max_values=1,
+        options=[
+            discord.SelectOption(label="0%", value="0", description="Stumm"),
+            discord.SelectOption(label="25%", value="25", description="Sehr leise"),
+            discord.SelectOption(label="50%", value="50", description="Leise"),
+            discord.SelectOption(label="70%", value="70", description="Standard"),
+            discord.SelectOption(label="100%", value="100", description="Normal"),
+            discord.SelectOption(label="150%", value="150", description="Laut"),
+            discord.SelectOption(label="200%", value="200", description="Sehr laut"),
+        ],
+    )
+    async def volume_select(
+        self,
+        interaction: discord.Interaction,
+        select: discord.ui.Select,
+    ):
+        volume = int(select.values[0])
+        update_guild_setting(self.guild_id, "volume", volume)
+        apply_volume_to_current_song(self.guild_id)
+
+        await interaction.response.send_message(
+            f"Bot-Lautstärke wurde auf {volume}% gesetzt.",
+            ephemeral=True,
+        )
+
+    @discord.ui.select(
+        placeholder="Auto-Disconnect Zeit auswählen",
+        min_values=1,
+        max_values=1,
+        options=[
+            discord.SelectOption(label="1 Minute", value="1"),
+            discord.SelectOption(label="3 Minuten", value="3"),
+            discord.SelectOption(label="5 Minuten", value="5"),
+            discord.SelectOption(label="10 Minuten", value="10"),
+            discord.SelectOption(label="15 Minuten", value="15"),
+        ],
+    )
+    async def idle_select(
+        self,
+        interaction: discord.Interaction,
+        select: discord.ui.Select,
+    ):
+        minutes = int(select.values[0])
+        update_guild_setting(self.guild_id, "idle_disconnect_minutes", minutes)
+
+        await interaction.response.send_message(
+            f"Auto-Disconnect wurde auf {minutes} Minute(n) gesetzt.",
+            ephemeral=True,
+        )
+
+    @discord.ui.select(
+        placeholder="Spotify-Playlist Limit auswählen",
+        min_values=1,
+        max_values=1,
+        options=[
+            discord.SelectOption(label="10 Songs", value="10"),
+            discord.SelectOption(label="25 Songs", value="25"),
+            discord.SelectOption(label="50 Songs", value="50"),
+            discord.SelectOption(label="75 Songs", value="75"),
+            discord.SelectOption(label="100 Songs", value="100"),
+        ],
+    )
+    async def playlist_limit_select(
+        self,
+        interaction: discord.Interaction,
+        select: discord.ui.Select,
+    ):
+        limit = int(select.values[0])
+        update_guild_setting(self.guild_id, "spotify_playlist_limit", limit)
+
+        await interaction.response.send_message(
+            f"Spotify-Playlist Limit wurde auf {limit} Song(s) gesetzt.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Queue öffentlich", emoji="🌍", style=ButtonStyle.secondary)
+    async def queue_public_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        update_guild_setting(self.guild_id, "show_queue_public", True)
+
+        await interaction.response.send_message(
+            "Queue-Anzeige ist jetzt öffentlich.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Queue privat", emoji="🔒", style=ButtonStyle.secondary)
+    async def queue_private_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ):
+        update_guild_setting(self.guild_id, "show_queue_public", False)
+
+        await interaction.response.send_message(
+            "Queue-Anzeige ist jetzt privat.",
+            ephemeral=True,
+        )
 
 
 # ============================================================
@@ -729,6 +1128,37 @@ async def on_ready():
 # ============================================================
 # COMMANDS
 # ============================================================
+
+@tree.command(name="help", description="Zeigt alle MusicBot Commands und Buttons.")
+async def help_command(interaction: discord.Interaction):
+    embed = create_help_embed()
+    await interaction.response.send_message(embed=embed)
+
+
+@tree.command(name="settings", description="Öffnet das MusicBot Settings-Menü.")
+async def settings_command(interaction: discord.Interaction):
+    if interaction.guild_id is None:
+        await interaction.response.send_message(
+            "Dieser Command funktioniert nur auf einem Server.",
+            ephemeral=True,
+        )
+        return
+
+    if not is_owner(interaction.user.id):
+        await interaction.response.send_message(
+            "Du darfst die Bot-Einstellungen nicht ändern.",
+            ephemeral=True,
+        )
+        return
+
+    embed = create_settings_embed(interaction.guild_id)
+
+    await interaction.response.send_message(
+        embed=embed,
+        view=SettingsView(interaction.guild_id),
+        ephemeral=True,
+    )
+
 
 @tree.command(name="play", description="Spielt einen YouTube- oder Spotify-Link ab.")
 @app_commands.describe(url="YouTube- oder Spotify-Track-URL")
@@ -761,7 +1191,7 @@ async def play(interaction: discord.Interaction, url: str):
                 discord.Color.orange(),
             )
 
-            await interaction.followup.send(embed=embed)
+            await interaction.followup.send(embed=embed, view=MusicControlView())
             return
 
         queues[guild_id].append(song)
@@ -793,7 +1223,18 @@ async def play_playlist(interaction: discord.Interaction, url: str):
             await interaction.followup.send("Dieser Command funktioniert nur auf einem Server.")
             return
 
-        songs = await create_songs_from_playlist(url, interaction.user.display_name)
+        settings = get_guild_settings(guild_id)
+        playlist_limit = settings.get("spotify_playlist_limit", 25)
+
+        songs = await create_songs_from_playlist(
+            url,
+            interaction.user.display_name,
+            playlist_limit=playlist_limit,
+        )
+
+        if not songs:
+            await interaction.followup.send("Keine abspielbaren Songs gefunden.")
+            return
 
         playlist_id = str(uuid.uuid4())
         playlist_name = "Playlist"
@@ -801,10 +1242,6 @@ async def play_playlist(interaction: discord.Interaction, url: str):
         for song in songs:
             song.playlist_id = playlist_id
             song.playlist_name = playlist_name
-            
-        if not songs:
-            await interaction.followup.send("Keine abspielbaren Songs gefunden.")
-            return
 
         queues.setdefault(guild_id, [])
         now_playing.setdefault(guild_id, None)
@@ -827,7 +1264,7 @@ async def play_playlist(interaction: discord.Interaction, url: str):
             )
 
             embed.add_field(
-                name="Playlist",
+                name="Playlist hinzugefügt",
                 value=f"{len(songs)} Song(s) hinzugefügt.",
                 inline=False,
             )
@@ -835,16 +1272,13 @@ async def play_playlist(interaction: discord.Interaction, url: str):
             await interaction.followup.send(embed=embed, view=MusicControlView())
             return
 
-        embed = discord.Embed(
-            title="Playlist queued",
-            description=f"{len(songs)} Song(s) wurden zur Queue hinzugefügt.",
-            color=discord.Color.orange(),
+        embed = create_playlist_queued_embed(
+            songs=songs,
+            added_count=len(songs),
+            playlist_name=playlist_name,
         )
 
-        if first_song.thumbnail:
-            embed.set_thumbnail(url=first_song.thumbnail)
-
-        await interaction.followup.send(embed=embed)
+        await interaction.followup.send(embed=embed, view=MusicControlView())
 
     except Exception as ex:
         await interaction.followup.send(f"Fehler: {ex}")
@@ -864,6 +1298,7 @@ async def skip(interaction: discord.Interaction):
 
     await interaction.response.send_message("Es läuft gerade kein Song.")
 
+
 @tree.command(name="skip_playlist", description="Überspringt die komplette aktuelle Playlist.")
 async def skip_playlist(interaction: discord.Interaction):
     if interaction.guild_id is None:
@@ -873,14 +1308,17 @@ async def skip_playlist(interaction: discord.Interaction):
     skipped, skipped_count, playlist_name = skip_current_playlist(interaction.guild_id)
 
     if skipped:
+        playlist_text = f" `{playlist_name}`" if playlist_name else ""
+
         await interaction.response.send_message(
-            f"Playlist übersprungen. {skipped_count} Song(s) entfernt."
+            f"Playlist{playlist_text} übersprungen. {skipped_count} Song(s) entfernt."
         )
         return
 
     await interaction.response.send_message(
         "Der aktuelle Song gehört zu keiner Playlist."
     )
+
 
 @tree.command(name="pause", description="Pausiert die Musik.")
 async def pause(interaction: discord.Interaction):
@@ -912,8 +1350,16 @@ async def queue(interaction: discord.Interaction):
         await interaction.response.send_message("Dieser Command funktioniert nur auf einem Server.")
         return
 
+    settings = get_guild_settings(interaction.guild_id)
+    show_public = settings.get("show_queue_public", True)
+
     embed = create_queue_embed(interaction.guild_id)
-    await interaction.response.send_message(embed=embed)
+
+    await interaction.response.send_message(
+        embed=embed,
+        view=MusicControlView(),
+        ephemeral=not show_public,
+    )
 
 
 @tree.command(name="nowplaying", description="Zeigt den aktuellen Song.")
@@ -949,6 +1395,7 @@ async def leave(interaction: discord.Interaction):
     queues[guild_id] = []
     now_playing[guild_id] = None
     history[guild_id] = []
+    current_audio_sources.pop(guild_id, None)
     cancel_idle_timer(guild_id)
 
     if voice_client:
