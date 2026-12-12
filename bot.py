@@ -31,7 +31,7 @@ SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
 # OWNER / SETTINGS
 # ============================================================
 
-OWNER_USER_ID = 282937869268680705
+OWNER_USER_ID = 0 #Your Discord User ID here
 SETTINGS_FILE = "musicbot_settings.json"
 
 DEFAULT_SETTINGS = {
@@ -384,47 +384,83 @@ def create_queue_embed(guild_id: int) -> discord.Embed:
         color=discord.Color.blurple(),
     )
 
+    max_field_length = 1024
+    max_song_length = 450
+    max_displayed_songs = 10
+
+    def text_length(value: str) -> int:
+        return len(value.encode("utf-16-le")) // 2
+
+    def format_song(song: Song) -> str:
+        title = song.title[:150]
+        playlist = (song.playlist_name or "")[:60]
+        requested_by = song.requested_by[:60]
+
+        playlist_text = f" `[{playlist}]`" if playlist else ""
+
+        line = (
+            f"[{title}]({song.webpage_url})"
+            f"{playlist_text} — {requested_by}"
+        )
+
+        # Fall back to plain text if the link is too long.
+        if text_length(line) > max_song_length:
+            line = f"{title}{playlist_text} — {requested_by}"
+
+        return line
+
     if current:
-        now_text = f"[{current.title}]({current.webpage_url})"
-
-        if current.playlist_name:
-            now_text += f"\nPlaylist: `{current.playlist_name}`"
-
         embed.add_field(
             name="Jetzt",
-            value=now_text,
+            value=format_song(current),
             inline=False,
         )
 
     if queue_items:
         queue_text = ""
+        field_name = "Nächste Songs"
 
-        for index, song in enumerate(queue_items[:10], start=1):
-            playlist_text = ""
+        for index, song in enumerate(
+            queue_items[:max_displayed_songs],
+            start=1,
+        ):
+            line = f"`{index}.` {format_song(song)}\n"
 
-            if song.playlist_name:
-                playlist_text = f" `[{song.playlist_name}]`"
+            # Start a new field before exceeding Discord's limit.
+            if text_length(queue_text + line) > max_field_length:
+                embed.add_field(
+                    name=field_name,
+                    value=queue_text.rstrip(),
+                    inline=False,
+                )
 
-            queue_text += (
-                f"`{index}.` "
-                f"[{song.title}]({song.webpage_url})"
-                f"{playlist_text} — {song.requested_by}\n"
+                queue_text = ""
+                field_name = "Nächste Songs (Fortsetzung)"
+
+            queue_text += line
+
+        if queue_text:
+            embed.add_field(
+                name=field_name,
+                value=queue_text.rstrip(),
+                inline=False,
             )
 
-        if len(queue_items) > 10:
-            queue_text += f"\n...und {len(queue_items) - 10} weitere."
-
-        embed.add_field(
-            name="Nächste Songs",
-            value=queue_text,
-            inline=False,
-        )
     else:
         embed.add_field(
             name="Nächste Songs",
             value="Die Queue ist leer.",
             inline=False,
         )
+
+    remaining = max(0, len(queue_items) - max_displayed_songs)
+
+    footer = f"{len(queue_items)} Song(s) in der Queue"
+
+    if remaining:
+        footer += f" • {remaining} weitere Songs"
+
+    embed.set_footer(text=footer)
 
     return embed
 
@@ -1119,9 +1155,18 @@ class SettingsView(discord.ui.View):
 # EVENTS
 # ============================================================
 
+# bot.py
+
 @client.event
 async def on_ready():
-    await tree.sync()
+    try:
+        synced = await tree.sync()
+        print(f"{len(synced)} Slash-Command(s) synchronisiert.")
+    except discord.errors.DiscordServerError as ex:
+        print(f"Discord API aktuell nicht verfügbar. Slash-Command-Sync übersprungen: {ex}")
+    except Exception as ex:
+        print(f"Slash-Command-Sync fehlgeschlagen: {ex}")
+
     print(f"Bot ist online als {client.user}")
 
 

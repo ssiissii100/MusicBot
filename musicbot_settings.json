@@ -1,0 +1,8 @@
+{
+    "926031375386165290": {
+        "volume": 25,
+        "idle_disconnect_minutes": 5,
+        "spotify_playlist_limit": 25,
+        "show_queue_public": true
+    }
+}
