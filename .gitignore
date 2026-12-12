@@ -1,0 +1,22 @@
+# Credentials
+.env
+.env.*
+!.env.example
+
+# Spotify cache
+.cache
+.cache-*
+
+# Local settings
+musicbot_settings.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+.vs/
